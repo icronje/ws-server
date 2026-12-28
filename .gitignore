@@ -1,0 +1,15 @@
+# Build output
+build/
+cmake-build-*/
+
+# Local dependency checkouts / symlinks.
+# These point at absolute paths on the build machine and are provided by the
+# bootstrap script (see scripts/bootstrap-deps.sh), not by the repository.
+third_party/uWebSockets
+third_party/Catch2
+third_party/zlib
+
+# Editor / OS noise
+*.swp
+.DS_Store
+compile_commands.json
