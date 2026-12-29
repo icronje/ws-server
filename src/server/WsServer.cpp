@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 
 namespace ws::server {
 
@@ -91,6 +92,16 @@ void WsServer::start() {
     }
 }
 
+void WsServer::register_close_hook(std::uint32_t worker_index, Task close_hook) {
+    std::lock_guard<std::mutex> lock(close_hooks_mutex_);
+    close_hooks_[worker_index] = std::move(close_hook);
+}
+
+void WsServer::unregister_close_hook(std::uint32_t worker_index) {
+    std::lock_guard<std::mutex> lock(close_hooks_mutex_);
+    close_hooks_.erase(worker_index);
+}
+
 void WsServer::shutdown() {
     if (!running_.exchange(false, std::memory_order_acq_rel)) {
         return;
@@ -99,12 +110,47 @@ void WsServer::shutdown() {
 
     spdlog::info("Shutting down server");
 
+    // A worker thread spends its whole life inside app.run(), which only
+    // returns once the app is closed. Signalling the workers is therefore
+    // not enough: the app has to be closed, or the join below would block
+    // forever.
+    //
+    // Each app is closed on the thread that owns it, because closing a
+    // uWS app touches its socket context and its listen sockets, which is
+    // only safe from the owning thread. The close is therefore posted onto
+    // each worker loop with defer_to_loop(), and the worker picks it up as
+    // soon as it returns to its event loop.
+    for (std::uint32_t index = 0; index < workers_.size(); ++index) {
+        dispatcher_.defer_to_loop(index, [this, index]() {
+            // Copy the hook out and release the lock before running it: the
+            // hook closes the app, which makes app.run() return and the
+            // worker call unregister_close_hook() for this same index, and
+            // that would deadlock on a lock held across the call.
+            Task hook;
+            {
+                std::lock_guard<std::mutex> lock(close_hooks_mutex_);
+                const auto entry = close_hooks_.find(index);
+                if (entry != close_hooks_.end()) {
+                    hook = entry->second;
+                }
+            }
+            if (hook) {
+                hook();
+            }
+        });
+    }
+
     for (std::thread &worker : workers_) {
         if (worker.joinable()) {
             worker.join();
         }
     }
     workers_.clear();
+
+    {
+        std::lock_guard<std::mutex> lock(close_hooks_mutex_);
+        close_hooks_.clear();
+    }
 }
 
 void WsServer::worker_main(std::uint32_t worker_index) {
@@ -290,10 +336,17 @@ void WsServer::worker_main(std::uint32_t worker_index) {
     uWS::Loop *loop = app.getLoop();
     dispatcher_.register_loop(loop);
 
+    // Register the hook that shutdown() uses to stop this worker. The hook
+    // runs on this worker's own thread, so closing the app here is safe:
+    // us_socket_context_close() closes the listen socket and the connected
+    // sockets, which removes the last poll and lets app.run() return.
+    register_close_hook(worker_index, [&app]() { app.close(); });
+
     // The uWS event loop runs until the app is closed.
     app.run();
 
     dispatcher_.unregister_loop(loop);
+    unregister_close_hook(worker_index);
 }
 
 } // namespace ws::server

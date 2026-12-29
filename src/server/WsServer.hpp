@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -94,8 +95,22 @@ private:
     /// Body of a worker thread: owns its loop, router and limiter.
     void worker_main(std::uint32_t worker_index);
 
+    /// Register the hook that closes this worker's uWS app. The hook is
+    /// always invoked on the worker's own thread.
+    void register_close_hook(std::uint32_t worker_index, Task close_hook);
+
+    /// Remove a previously registered close hook.
+    void unregister_close_hook(std::uint32_t worker_index);
+
     ServerConfig config_;
     LoopDispatcher dispatcher_;
+
+    /// Per-worker hooks that close the worker's uWS app, indexed by worker
+    /// index. Guarded by close_hooks_mutex_ because shutdown() reads them
+    /// from the main thread while the workers register and unregister from
+    /// their own threads.
+    std::map<std::uint32_t, Task> close_hooks_;
+    mutable std::mutex close_hooks_mutex_;
 
     /// Shared across workers: channel membership for the pub/sub broker.
     handlers::ChannelRegistry channel_registry_;
