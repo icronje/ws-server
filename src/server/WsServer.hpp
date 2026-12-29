@@ -11,6 +11,7 @@
 #define WS_SERVER_WS_SERVER_HPP
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -95,22 +96,31 @@ private:
     /// Body of a worker thread: owns its loop, router and limiter.
     void worker_main(std::uint32_t worker_index);
 
-    /// Register the hook that closes this worker's uWS app. The hook is
-    /// always invoked on the worker's own thread.
-    void register_close_hook(std::uint32_t worker_index, Task close_hook);
+    /// Register the hook that closes a worker's uWS app. The hook is keyed
+    /// by the dispatcher slot of that worker and is always invoked on the
+    /// worker's own thread.
+    void register_close_hook(std::size_t slot, Task close_hook);
 
     /// Remove a previously registered close hook.
-    void unregister_close_hook(std::uint32_t worker_index);
+    void unregister_close_hook(std::size_t slot);
 
     ServerConfig config_;
     LoopDispatcher dispatcher_;
 
-    /// Per-worker hooks that close the worker's uWS app, indexed by worker
-    /// index. Guarded by close_hooks_mutex_ because shutdown() reads them
-    /// from the main thread while the workers register and unregister from
-    /// their own threads.
-    std::map<std::uint32_t, Task> close_hooks_;
+    /// Per-worker hooks that close the worker's uWS app, indexed by the
+    /// dispatcher's slot. Guarded by close_hooks_mutex_ because shutdown()
+    /// reads them from the main thread while the workers register and
+    /// unregister from their own threads.
+    std::map<std::size_t, Task> close_hooks_;
     mutable std::mutex close_hooks_mutex_;
+
+    /// The dispatcher slot each worker actually got from register_loop(),
+    /// keyed by worker index. The slot is not guaranteed to equal the worker
+    /// index: workers register concurrently, so the order depends on which
+    /// worker wins the race. shutdown() has to post the close onto the real
+    /// slot, otherwise the close lands on another worker's loop and the
+    /// intended worker never leaves app.run().
+    std::map<std::uint32_t, std::size_t> worker_slots_;
 
     /// Shared across workers: channel membership for the pub/sub broker.
     handlers::ChannelRegistry channel_registry_;

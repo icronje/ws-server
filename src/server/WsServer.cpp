@@ -92,14 +92,14 @@ void WsServer::start() {
     }
 }
 
-void WsServer::register_close_hook(std::uint32_t worker_index, Task close_hook) {
+void WsServer::register_close_hook(std::size_t slot, Task close_hook) {
     std::lock_guard<std::mutex> lock(close_hooks_mutex_);
-    close_hooks_[worker_index] = std::move(close_hook);
+    close_hooks_[slot] = std::move(close_hook);
 }
 
-void WsServer::unregister_close_hook(std::uint32_t worker_index) {
+void WsServer::unregister_close_hook(std::size_t slot) {
     std::lock_guard<std::mutex> lock(close_hooks_mutex_);
-    close_hooks_.erase(worker_index);
+    close_hooks_.erase(slot);
 }
 
 void WsServer::shutdown() {
@@ -120,16 +120,27 @@ void WsServer::shutdown() {
     // only safe from the owning thread. The close is therefore posted onto
     // each worker loop with defer_to_loop(), and the worker picks it up as
     // soon as it returns to its event loop.
-    for (std::uint32_t index = 0; index < workers_.size(); ++index) {
-        dispatcher_.defer_to_loop(index, [this, index]() {
+    std::vector<std::size_t> slots;
+    {
+        // Snapshot the slots under the lock: a worker erases its own entry
+        // when it exits, and shutdown() runs on the main thread.
+        std::lock_guard<std::mutex> lock(close_hooks_mutex_);
+        slots.reserve(worker_slots_.size());
+        for (const auto &worker : worker_slots_) {
+            slots.push_back(worker.second);
+        }
+    }
+
+    for (const std::size_t slot : slots) {
+        dispatcher_.defer_to_loop(slot, [this, slot]() {
             // Copy the hook out and release the lock before running it: the
             // hook closes the app, which makes app.run() return and the
-            // worker call unregister_close_hook() for this same index, and
-            // that would deadlock on a lock held across the call.
+            // worker call unregister_close_hook(), and that would deadlock
+            // on a lock held across the call.
             Task hook;
             {
                 std::lock_guard<std::mutex> lock(close_hooks_mutex_);
-                const auto entry = close_hooks_.find(index);
+                const auto entry = close_hooks_.find(slot);
                 if (entry != close_hooks_.end()) {
                     hook = entry->second;
                 }
@@ -334,19 +345,32 @@ void WsServer::worker_main(std::uint32_t worker_index) {
 
     // Register this worker's loop so other workers can post work onto it.
     uWS::Loop *loop = app.getLoop();
-    dispatcher_.register_loop(loop);
+
+    // The dispatcher hands out a slot index. It is not guaranteed to be the
+    // same as worker_index: workers register concurrently, so the slot order
+    // depends on which worker wins the race. The slot has to be recorded and
+    // used later, otherwise a close could be posted onto the wrong loop.
+    const std::size_t slot = dispatcher_.register_loop(loop, worker_index);
+    {
+        std::lock_guard<std::mutex> lock(close_hooks_mutex_);
+        worker_slots_[worker_index] = slot;
+    }
 
     // Register the hook that shutdown() uses to stop this worker. The hook
     // runs on this worker's own thread, so closing the app here is safe:
     // us_socket_context_close() closes the listen socket and the connected
     // sockets, which removes the last poll and lets app.run() return.
-    register_close_hook(worker_index, [&app]() { app.close(); });
+    register_close_hook(slot, [&app]() { app.close(); });
 
     // The uWS event loop runs until the app is closed.
     app.run();
 
     dispatcher_.unregister_loop(loop);
-    unregister_close_hook(worker_index);
+    unregister_close_hook(slot);
+    {
+        std::lock_guard<std::mutex> lock(close_hooks_mutex_);
+        worker_slots_.erase(worker_index);
+    }
 }
 
 } // namespace ws::server

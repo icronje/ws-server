@@ -17,31 +17,48 @@ inline uWS::MoveOnlyFunction<void()> to_move_only(Task task) {
 
 } // namespace
 
-std::size_t LoopDispatcher::register_loop(uWS::Loop *loop) {
+std::size_t LoopDispatcher::register_loop(uWS::Loop *loop,
+                                          std::size_t worker_index) {
     if (loop == nullptr) {
-        return static_cast<std::size_t>(-1);
+        return kInvalidSlot;
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
 
+    std::size_t slot = kInvalidSlot;
+
     // Reuse an existing slot if this loop is already registered.
     for (std::size_t i = 0; i < loops_.size(); ++i) {
         if (loops_[i] == loop) {
-            return i;
+            slot = i;
+            break;
         }
     }
 
-    // Reclaim a tombstoned slot (unregistered but index preserved) if one
-    // exists, so worker indices stay stable and are not permanently consumed.
-    for (std::size_t i = 0; i < loops_.size(); ++i) {
-        if (loops_[i] == nullptr) {
-            loops_[i] = loop;
-            return i;
+    if (slot == kInvalidSlot) {
+        // Reclaim a tombstoned slot (unregistered but index preserved) if one
+        // exists, so slots stay stable and are not permanently consumed.
+        for (std::size_t i = 0; i < loops_.size(); ++i) {
+            if (loops_[i] == nullptr) {
+                loops_[i] = loop;
+                slot = i;
+                break;
+            }
         }
     }
 
-    loops_.push_back(loop);
-    return loops_.size() - 1;
+    if (slot == kInvalidSlot) {
+        loops_.push_back(loop);
+        slot = loops_.size() - 1;
+    }
+
+    // Remember which worker owns this slot so that callers holding a worker
+    // index can resolve it to the correct slot later.
+    if (worker_index != kUntrackedWorker) {
+        worker_slots_[worker_index] = slot;
+    }
+
+    return slot;
 }
 
 void LoopDispatcher::unregister_loop(uWS::Loop *loop) {
@@ -53,10 +70,16 @@ void LoopDispatcher::unregister_loop(uWS::Loop *loop) {
 
     for (std::size_t i = 0; i < loops_.size(); ++i) {
         if (loops_[i] == loop) {
-            // Tombstone rather than erase: worker indices must remain stable
-            // so that in-flight defer_to_loop(index) calls never target the
-            // wrong worker.
+            // Tombstone rather than erase: slots must remain stable so that
+            // in-flight defer_to_loop(slot) calls never target the wrong
+            // worker.
             loops_[i] = nullptr;
+            for (auto it = worker_slots_.begin(); it != worker_slots_.end(); ++it) {
+                if (it->second == i) {
+                    worker_slots_.erase(it);
+                    break;
+                }
+            }
             return;
         }
     }
@@ -126,9 +149,20 @@ uWS::Loop *LoopDispatcher::loop_at(std::size_t index) const {
     return loops_[index];
 }
 
+std::size_t LoopDispatcher::slot_for_worker(std::size_t worker_index) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const auto it = worker_slots_.find(worker_index);
+    if (it == worker_slots_.end()) {
+        return kInvalidSlot;
+    }
+    return it->second;
+}
+
 void LoopDispatcher::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     loops_.clear();
+    worker_slots_.clear();
 }
 
 } // namespace ws::server

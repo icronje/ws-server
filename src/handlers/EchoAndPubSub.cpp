@@ -181,8 +181,29 @@ void register_publish_handler(protocol::MessageRouter &router,
                                     const std::uint32_t target_worker = subscriber.worker_index;
                                     const std::uint64_t target_connection = subscriber.connection_id;
 
+                                    // defer_to_loop() takes a dispatcher *slot*,
+                                    // not a worker index. Workers register
+                                    // concurrently, so the slot a worker got is
+                                    // a permutation of the worker indexes and
+                                    // the two must not be used
+                                    // interchangeably. Resolve the
+                                    // subscriber's worker index to its real
+                                    // slot before posting, otherwise the
+                                    // event is delivered onto the wrong
+                                    // worker's loop and the subscriber never
+                                    // sees it.
+                                    const std::size_t target_slot =
+                                        dispatcher.slot_for_worker(target_worker);
+                                    if (target_slot ==
+                                        server::kInvalidSlot) {
+                                        // The owning worker is gone; drop
+                                        // this subscriber's event instead of
+                                        // posting it to an arbitrary loop.
+                                        continue;
+                                    }
+
                                     dispatcher.defer_to_loop(
-                                        target_worker,
+                                        target_slot,
                                         [target_worker, target_connection, event,
                                          &delivery_registry]() {
                                             // Resolve the hook of the receiving

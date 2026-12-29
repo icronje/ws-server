@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <functional>
 #include <mutex>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,12 @@ namespace ws::server {
 /// std::function (not uWS::MoveOnlyFunction) because broadcast() must post a
 /// *copy* of the same task to every registered loop.
 using Task = std::function<void()>;
+
+/// Sentinel for "no worker index" when registering a loop.
+inline constexpr std::size_t kUntrackedWorker = static_cast<std::size_t>(-1);
+
+/// Sentinel returned by slot_for_worker() when the worker is not registered.
+inline constexpr std::size_t kInvalidSlot = static_cast<std::size_t>(-1);
 
 /// Thread-safe registry mapping worker index -> uWS event loop.
 ///
@@ -45,11 +52,19 @@ public:
     LoopDispatcher(LoopDispatcher &&) = delete;
     LoopDispatcher &operator=(LoopDispatcher &&) = delete;
 
-    /// Register a worker event loop. Returns the worker index assigned to it.
+    /// Register a worker event loop. Returns the slot assigned to it.
     ///
     /// Safe to call from the worker thread itself during startup. Registering
-    /// the same loop twice is a no-op and returns the existing index.
-    std::size_t register_loop(uWS::Loop *loop);
+    /// the same loop twice is a no-op and returns the existing slot.
+    ///
+    /// `worker_index` is the caller's own worker index. It is used to build
+    /// the worker-index -> slot mapping that slot_for_worker() exposes. The
+    /// slot itself is NOT the worker index: workers register concurrently, so
+    /// the slot order depends on which worker wins the race. Passing
+    /// `kUntrackedWorker` (the default) skips the mapping, which is only
+    /// useful for callers that do not need worker-index lookup.
+    std::size_t register_loop(uWS::Loop *loop,
+                              std::size_t worker_index = kUntrackedWorker);
 
     /// Remove a previously registered worker event loop.
     ///
@@ -75,6 +90,18 @@ public:
     /// Look up the loop registered at `index`, or nullptr if none.
     uWS::Loop *loop_at(std::size_t index) const;
 
+    /// Resolve a worker index to the dispatcher slot that worker registered.
+    ///
+    /// Callers that hold a worker index (for example a pub/sub subscriber
+    /// record) must resolve it through this method before calling
+    /// defer_to_loop(), because defer_to_loop() takes a *slot*, not a worker
+    /// index. Passing a worker index directly targets the wrong loop whenever
+    /// the two differ.
+    ///
+    /// Returns `kInvalidSlot` when the worker never registered, or registered
+    /// without a worker index.
+    std::size_t slot_for_worker(std::size_t worker_index) const;
+
     /// Remove every registered loop. Used during shutdown/teardown.
     void clear();
 
@@ -84,8 +111,13 @@ private:
     /// deadlocking against a worker that is itself registering/unregistering.
     mutable std::mutex mutex_;
 
-    /// Registered worker loops, indexed by worker index.
+    /// Registered worker loops, indexed by slot.
     std::vector<uWS::Loop *> loops_;
+
+    /// Maps a worker index to the slot that worker registered. Workers
+    /// register concurrently, so the slot order is a permutation of the
+    /// worker indexes and the two must not be used interchangeably.
+    std::unordered_map<std::size_t, std::size_t> worker_slots_;
 };
 
 } // namespace ws::server
