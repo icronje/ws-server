@@ -1,7 +1,7 @@
 // main - Entry point of the WebSocket server.
 //
 // Usage:
-//   ws-server [--config <path>]
+//   ws-server [--config <path>] [--port <port>]
 //
 // The configuration defaults to config/server.json relative to the working
 // directory. SIGINT and SIGTERM trigger a graceful shutdown.
@@ -40,11 +40,13 @@ extern "C" void handle_signal(int signal) {
 
 /// Print the usage text.
 void print_usage(const char *program) {
-    std::cout << "Usage: " << program << " [--config <path>]\n"
+    std::cout << "Usage: " << program << " [--config <path>] [--port <port>]\n"
               << "\n"
               << "Options:\n"
               << "  --config <path>  Path to the server configuration file\n"
               << "                  (default: config/server.json)\n"
+              << "  --port <port>    Override listening port from config\n"
+              << "                  (default: from config file)\n"
               << "  --help          Show this message\n";
 }
 
@@ -52,11 +54,24 @@ void print_usage(const char *program) {
 
 int main(int argc, char **argv) {
     std::string config_path = "config/server.json";
+    std::optional<std::uint16_t> cli_port;
 
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--config" && i + 1 < argc) {
             config_path = argv[++i];
+        } else if (argument == "--port" && i + 1 < argc) {
+            try {
+                long port_value = std::stol(argv[++i]);
+                if (port_value < 1 || port_value > 65535) {
+                    std::cerr << "Port must be in range 1-65535\n";
+                    return 2;
+                }
+                cli_port = static_cast<std::uint16_t>(port_value);
+            } catch (const std::exception &) {
+                std::cerr << "Invalid port number\n";
+                return 2;
+            }
         } else if (argument == "--help" || argument == "-h") {
             print_usage(argv[0]);
             return 0;
@@ -75,6 +90,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    // Apply CLI port override if provided
+    if (cli_port.has_value()) {
+        spdlog::info("ws-server starting on port {} (config: {}, cli: {})", cli_port.value(), config.port, cli_port.value());
+        config.port = cli_port.value();
+    } else {
+        spdlog::info("ws-server starting with config {}", config_path);
+    }
+
     // Configure the logger.
     try {
         if (config.log_file.empty()) {
@@ -90,8 +113,6 @@ int main(int argc, char **argv) {
         std::cerr << "Failed to configure logging: " << error.what() << "\n";
         return 1;
     }
-
-    spdlog::info("ws-server starting with config {}", config_path);
 
     ws::server::WsServer server(config);
     g_server = &server;

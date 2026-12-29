@@ -28,7 +28,7 @@
   "auth": {
     "enabled": true,
     "mode": "hs256",
-    "jwt_secret": "change-me-in-production",
+    "jwt_secret": "ELvCY1ZTM60gx8MW+pxrsyGAq8QNdYHsC5hXgpQUHlo=",
     "jwks_url": "",
     "jwks_cache_ttl_seconds": 300,
     "required_claims": ["exp", "sub"],
