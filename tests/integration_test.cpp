@@ -23,13 +23,20 @@
 #include "security/RateLimiter.hpp"
 #include "server/SessionData.hpp"
 
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/param_build.h>
+#include <openssl/rsa.h>
 
 #include <chrono>
 #include <optional>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 using namespace ws;
 
@@ -120,6 +127,147 @@ std::string make_hs256_token(const std::string &secret, const std::string &claim
 
     std::string raw(reinterpret_cast<const char *>(digest), length);
     return signing_input + "." + base64url_encode(raw);
+}
+
+/// An RSA key pair used to sign test tokens and to publish a JWKS.
+struct TestRsaKey {
+    /// The private key, used to sign tokens.
+    EVP_PKEY *pkey = nullptr;
+
+    /// The key id published in the JWKS and in the token header.
+    std::string kid;
+
+    ~TestRsaKey() {
+        if (pkey != nullptr) {
+            EVP_PKEY_free(pkey);
+        }
+    }
+
+    TestRsaKey() = default;
+    TestRsaKey(const TestRsaKey &) = delete;
+    TestRsaKey &operator=(const TestRsaKey &) = delete;
+
+    TestRsaKey(TestRsaKey &&other) noexcept
+        : pkey(other.pkey), kid(std::move(other.kid)) {
+        other.pkey = nullptr;
+    }
+
+    TestRsaKey &operator=(TestRsaKey &&other) noexcept {
+        if (this != &other) {
+            if (pkey != nullptr) {
+                EVP_PKEY_free(pkey);
+            }
+            pkey = other.pkey;
+            kid = std::move(other.kid);
+            other.pkey = nullptr;
+        }
+        return *this;
+    }
+};
+
+/// Generate a 2048-bit RSA key pair for the tests.
+TestRsaKey make_rsa_key(const std::string &kid) {
+    TestRsaKey key;
+    key.kid = kid;
+
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr);
+    REQUIRE(ctx != nullptr);
+    REQUIRE(EVP_PKEY_keygen_init(ctx) == 1);
+    REQUIRE(EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, 2048) == 1);
+    REQUIRE(EVP_PKEY_keygen(ctx, &key.pkey) == 1);
+    EVP_PKEY_CTX_free(ctx);
+
+    return key;
+}
+
+/// Sign `data` with the key, using RSASSA-PKCS1-v1_5 over SHA-256.
+///
+/// The raw signature is returned.
+std::vector<unsigned char> rsa_sign(EVP_PKEY *pkey, const std::string &data) {
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    REQUIRE(ctx != nullptr);
+    REQUIRE(EVP_DigestSignInit(ctx, nullptr, EVP_sha256(), nullptr, pkey) == 1);
+
+    std::size_t length = 0;
+    REQUIRE(EVP_DigestSign(ctx, nullptr, &length,
+                           reinterpret_cast<const unsigned char *>(data.data()),
+                           data.size()) == 1);
+
+    std::vector<unsigned char> signature(length);
+    REQUIRE(EVP_DigestSign(ctx, signature.data(), &length,
+                           reinterpret_cast<const unsigned char *>(data.data()),
+                           data.size()) == 1);
+    signature.resize(length);
+
+    EVP_MD_CTX_free(ctx);
+    return signature;
+}
+
+/// Build a signed RS256 JWT with the given claims.
+///
+/// `exp_offset_seconds` sets the `exp` claim relative to now. When it is
+/// `std::nullopt`, no `exp` claim is added at all.
+std::string make_rs256_token(EVP_PKEY *pkey, const std::string &kid,
+                              const std::string &claims_json,
+                              std::optional<std::int64_t> exp_offset_seconds = 3600) {
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+
+    nlohmann::json claims = nlohmann::json::parse(claims_json);
+    if (exp_offset_seconds.has_value() && !claims.contains("exp")) {
+        claims["exp"] = now + *exp_offset_seconds;
+    }
+    claims["iat"] = now;
+
+    nlohmann::json header = {{"alg", "RS256"}, {"typ", "JWT"}};
+    if (!kid.empty()) {
+        header["kid"] = kid;
+    }
+
+    const std::string signing_input =
+        base64url_encode(header.dump()) + "." + base64url_encode(claims.dump());
+
+    const auto signature = rsa_sign(pkey, signing_input);
+    return signing_input + "." + base64url_encode_bytes(signature.data(), signature.size());
+}
+
+/// Export the RSA public key of `pkey` as the JWK members "n" and "e".
+///
+/// Both members are base64url encoded, as the JWK specification requires.
+std::pair<std::string, std::string> rsa_public_jwk_members(EVP_PKEY *pkey) {
+    BIGNUM *n = nullptr;
+    BIGNUM *e = nullptr;
+    REQUIRE(EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_N, &n) == 1);
+    REQUIRE(EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_E, &e) == 1);
+
+    std::vector<unsigned char> modulus(BN_num_bytes(n));
+    BN_bn2bin(n, modulus.data());
+    std::vector<unsigned char> exponent(BN_num_bytes(e));
+    BN_bn2bin(e, exponent.data());
+
+    BN_free(n);
+    BN_free(e);
+
+    return {base64url_encode_bytes(modulus.data(), modulus.size()),
+            base64url_encode_bytes(exponent.data(), exponent.size())};
+}
+
+/// Build a JWKS document publishing the given keys.
+///
+/// Each entry is a (kid, key) pair.
+std::string make_jwks(const std::vector<std::pair<std::string, TestRsaKey *>> &keys) {
+    nlohmann::json entries = nlohmann::json::array();
+    for (const auto &[kid, key] : keys) {
+        const auto [modulus, exponent] = rsa_public_jwk_members(key->pkey);
+        entries.push_back({{"kty", "RSA"},
+                           {"kid", kid},
+                           {"use", "sig"},
+                           {"alg", "RS256"},
+                           {"n", modulus},
+                           {"e", exponent}});
+    }
+    return nlohmann::json({{"keys", entries}}).dump();
 }
 
 } // namespace
@@ -671,6 +819,191 @@ TEST_CASE("AuthVerifier reads a token from a raw query string", "[auth]") {
 // ---------------------------------------------------------------------------
 // ChannelRegistry
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// RS256 / JWKS
+// ---------------------------------------------------------------------------
+TEST_CASE("AuthVerifier accepts a valid RS256 token from a mock JWKS", "[auth][rs256][jwks]") {
+    const auto key = make_rsa_key("key-1");
+    const std::string jwks = make_jwks({{"key-1", const_cast<TestRsaKey *>(&key)}});
+
+    security::AuthConfig config;
+    config.mode = security::AuthMode::Rs256;
+    config.jwks_url = "https://example.test/.well-known/jwks.json";
+
+    security::AuthVerifier verifier(config);
+
+    // The mock endpoint serves the JWKS document, so no network is used.
+    verifier.set_jwks_fetcher([&jwks](std::string_view, std::string &body) {
+        body = jwks;
+        return true;
+    });
+
+    const std::string token =
+        make_rs256_token(key.pkey, "key-1", R"({"sub":"user-1","scope":"read write"})");
+    const auto result = verifier.verify_upgrade("Bearer " + token, "", "");
+
+    REQUIRE(result.valid);
+    REQUIRE(result.account_id != 0);
+    REQUIRE(result.permissions_bitmask == (server::kPermissionRead | server::kPermissionWrite));
+}
+
+TEST_CASE("AuthVerifier rejects an RS256 token with a bad signature", "[auth][rs256][jwks]") {
+    const auto key = make_rsa_key("key-1");
+    const auto other = make_rsa_key("key-2");
+    const std::string jwks = make_jwks({{"key-1", const_cast<TestRsaKey *>(&key)}});
+
+    security::AuthConfig config;
+    config.mode = security::AuthMode::Rs256;
+    config.jwks_url = "https://example.test/.well-known/jwks.json";
+
+    security::AuthVerifier verifier(config);
+    verifier.set_jwks_fetcher([&jwks](std::string_view, std::string &body) {
+        body = jwks;
+        return true;
+    });
+
+    // The token is signed with a key that the JWKS does not publish.
+    const std::string token =
+        make_rs256_token(other.pkey, "key-1", R"({"sub":"user-1","scope":"read"})");
+    const auto result = verifier.verify_upgrade("Bearer " + token, "", "");
+
+    REQUIRE_FALSE(result.valid);
+    REQUIRE(result.error == "Invalid signature");
+}
+
+TEST_CASE("AuthVerifier rejects an RS256 token whose kid is not published",
+          "[auth][rs256][jwks]") {
+    const auto key = make_rsa_key("key-1");
+    const std::string jwks = make_jwks({{"key-1", const_cast<TestRsaKey *>(&key)}});
+
+    security::AuthConfig config;
+    config.mode = security::AuthMode::Rs256;
+    config.jwks_url = "https://example.test/.well-known/jwks.json";
+
+    security::AuthVerifier verifier(config);
+    verifier.set_jwks_fetcher([&jwks](std::string_view, std::string &body) {
+        body = jwks;
+        return true;
+    });
+
+    // The token names a key id that the JWKS does not contain.
+    const std::string token =
+        make_rs256_token(key.pkey, "unknown-key", R"({"sub":"user-1","scope":"read"})");
+    const auto result = verifier.verify_upgrade("Bearer " + token, "", "");
+
+    REQUIRE_FALSE(result.valid);
+    REQUIRE(result.error == "No signing keys available");
+}
+
+TEST_CASE("JwksCache refreshes when the endpoint publishes a rotated key",
+          "[auth][rs256][jwks]") {
+    const auto first = make_rsa_key("key-1");
+    const auto second = make_rsa_key("key-2");
+
+    std::string jwks = make_jwks({{"key-1", const_cast<TestRsaKey *>(&first)}});
+
+    security::AuthConfig config;
+    config.mode = security::AuthMode::Rs256;
+    config.jwks_url = "https://example.test/.well-known/jwks.json";
+    // A zero TTL makes every lookup refetch, which is what a cache refresh is.
+    config.jwks_cache_ttl_seconds = 0;
+
+    security::AuthVerifier verifier(config);
+    verifier.set_jwks_fetcher([&jwks](std::string_view, std::string &body) {
+        body = jwks;
+        return true;
+    });
+
+    const std::string first_token =
+        make_rs256_token(first.pkey, "key-1", R"({"sub":"user-1","scope":"read"})");
+    const auto first_result = verifier.verify_upgrade("Bearer " + first_token, "", "");
+    REQUIRE(first_result.valid);
+    REQUIRE(verifier.cached_key_count() == 1);
+
+    // The endpoint rotates its keys: the old key disappears and a new one
+    // appears. The cache must pick up the change.
+    jwks = make_jwks({{"key-2", const_cast<TestRsaKey *>(&second)}});
+
+    const std::string second_token =
+        make_rs256_token(second.pkey, "key-2", R"({"sub":"user-2","scope":"read"})");
+    const auto second_result = verifier.verify_upgrade("Bearer " + second_token, "", "");
+
+    REQUIRE(second_result.valid);
+    REQUIRE(verifier.cached_key_count() == 1);
+}
+
+TEST_CASE("JwksCache keeps serving cached keys when the endpoint fails",
+          "[auth][rs256][jwks]") {
+    const auto key = make_rsa_key("key-1");
+    const std::string jwks = make_jwks({{"key-1", const_cast<TestRsaKey *>(&key)}});
+
+    // The endpoint starts healthy and then goes down.
+    bool endpoint_up = true;
+
+    security::JwksCache cache("https://example.test/.well-known/jwks.json", 0,
+                              [&jwks, &endpoint_up](std::string_view, std::string &body) {
+                                  if (!endpoint_up) {
+                                      body.clear();
+                                      return false;
+                                  }
+                                  body = jwks;
+                                  return true;
+                              });
+
+    security::JwksKey out;
+    REQUIRE(cache.get_key("key-1", out));
+    REQUIRE(cache.key_count() == 1);
+
+    // The endpoint goes down and the cache is stale. A transient failure must
+    // not invalidate the keys that are already cached.
+    endpoint_up = false;
+    REQUIRE(cache.get_key("key-1", out));
+    REQUIRE(out.kid == "key-1");
+    REQUIRE(cache.key_count() == 1);
+}
+
+TEST_CASE("JwksCache reports staleness and can be cleared", "[auth][rs256][jwks]") {
+    const auto key = make_rsa_key("key-1");
+    const std::string jwks = make_jwks({{"key-1", const_cast<TestRsaKey *>(&key)}});
+
+    security::JwksCache cache("https://example.test/.well-known/jwks.json", 300,
+                              [&jwks](std::string_view, std::string &body) {
+                                  body = jwks;
+                                  return true;
+                              });
+
+    // Nothing is cached yet, so the cache is stale.
+    REQUIRE(cache.is_stale());
+    REQUIRE(cache.key_count() == 0);
+
+    security::JwksKey out;
+    REQUIRE(cache.get_key("key-1", out));
+    REQUIRE(out.kid == "key-1");
+    REQUIRE(out.public_key_pem.find("BEGIN PUBLIC KEY") != std::string::npos);
+    REQUIRE(cache.key_count() == 1);
+    REQUIRE_FALSE(cache.is_stale());
+
+    // A key that is not published is not found.
+    security::JwksKey missing;
+    REQUIRE_FALSE(cache.get_key("key-2", missing));
+
+    cache.clear();
+    REQUIRE(cache.key_count() == 0);
+    REQUIRE(cache.is_stale());
+}
+
+TEST_CASE("JwksCache rejects a malformed JWKS document", "[auth][rs256][jwks]") {
+    security::JwksCache cache("https://example.test/.well-known/jwks.json", 300,
+                              [](std::string_view, std::string &body) {
+                                  body = "this is not json";
+                                  return true;
+                              });
+
+    security::JwksKey out;
+    REQUIRE_FALSE(cache.get_key("key-1", out));
+    REQUIRE(cache.key_count() == 0);
+}
+
 TEST_CASE("ChannelRegistry tracks subscribers", "[channels]") {
     handlers::ChannelRegistry registry;
 

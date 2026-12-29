@@ -4,6 +4,8 @@
 
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
 
 #include <algorithm>
 #include <array>
@@ -196,6 +198,50 @@ bool verify_hs256(std::string_view signing_input,
     return CRYPTO_memcmp(sig.data(), digest.data(), digest_len) == 0;
 }
 
+/// Verify an RS256 signature with an RSA public key in PEM form.
+///
+/// The signing input is the JWT header and claims joined by a dot, exactly as
+/// it appears in the token, and the signature is checked with RSA-PKCS1-v1_5
+/// over SHA-256.
+bool verify_rs256(std::string_view signing_input,
+                  std::string_view signature,
+                  const std::string &public_key_pem) {
+    const auto signature_bytes = base64url_decode(signature);
+    if (signature_bytes.empty()) {
+        return false;
+    }
+
+    BIO *bio = BIO_new_mem_buf(public_key_pem.data(),
+                               static_cast<int>(public_key_pem.size()));
+    if (bio == nullptr) {
+        return false;
+    }
+    EVP_PKEY *pkey = PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr);
+    BIO_free(bio);
+    if (pkey == nullptr) {
+        return false;
+    }
+
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (ctx == nullptr) {
+        EVP_PKEY_free(pkey);
+        return false;
+    }
+
+    bool ok = false;
+    if (EVP_DigestVerifyInit(ctx, nullptr, EVP_sha256(), nullptr, pkey) == 1) {
+        ok = EVP_DigestVerify(ctx,
+                              signature_bytes.data(),
+                              signature_bytes.size(),
+                              reinterpret_cast<const unsigned char *>(signing_input.data()),
+                              signing_input.size()) == 1;
+    }
+
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(pkey);
+    return ok;
+}
+
 /// Verify an HMAC-SHA256 token of the form "<payload>.<signature>".
 ///
 /// The signature is `base64url(HMAC-SHA256(secret, payload))`, so the payload
@@ -295,12 +341,38 @@ std::string AuthVerifier::extract_token(std::string_view auth_header,
 
 std::size_t AuthVerifier::cached_key_count() const {
     std::lock_guard<std::mutex> lock(cache_mutex_);
-    return jwks_keys_.size();
+    return jwks_cache_ ? jwks_cache_->key_count() : 0;
 }
 
 void AuthVerifier::clear_key_cache() {
     std::lock_guard<std::mutex> lock(cache_mutex_);
-    jwks_keys_.clear();
+    if (jwks_cache_) {
+        jwks_cache_->clear();
+    }
+}
+
+void AuthVerifier::set_jwks_fetcher(JwksFetcher fetcher) {
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    // The cache holds a reference to the fetcher, so it is rebuilt with the
+    // new one. The cached keys are dropped, so the next lookup refetches.
+    jwks_cache_.reset();
+    jwks_fetcher_ = std::move(fetcher);
+}
+
+JwksCache &AuthVerifier::jwks_cache() const {
+    // The cache is created on first use, so a verifier that never verifies an
+    // RS256 token never touches the network.
+    if (!jwks_cache_) {
+        jwks_cache_ = std::make_unique<JwksCache>(config_.jwks_url,
+                                                  config_.jwks_cache_ttl_seconds,
+                                                  jwks_fetcher_);
+    }
+    return *jwks_cache_;
+}
+
+bool AuthVerifier::jwks_key(std::string_view kid, JwksKey &out) const {
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    return jwks_cache().get_key(kid, out);
 }
 
 AuthResult AuthVerifier::verify_upgrade(std::string_view auth_header,
@@ -408,34 +480,42 @@ AuthResult AuthVerifier::verify_upgrade(std::string_view auth_header,
     }
 
     // Signature.
-    if (config_.mode == AuthMode::Hs256) {
-        // `token` is a std::string, and std::string::substr returns a new
-        // std::string *by value*. Binding that temporary to a std::string_view
-        // would leave the view dangling once the temporary is destroyed.
-        // Build the views over the stable `token` buffer instead.
-        const std::string_view token_view(token);
-        const std::size_t first_dot = token_view.find('.');
-        const std::size_t second_dot = token_view.find('.', first_dot + 1);
-        const std::string_view signing_input = token_view.substr(0, second_dot);
-        const std::string_view signature = token_view.substr(second_dot + 1);
+    //
+    // `token` is a std::string, and std::string::substr returns a new
+    // std::string *by value*. Binding that temporary to a std::string_view
+    // would leave the view dangling once the temporary is destroyed. Build the
+    // views over the stable `token` buffer instead.
+    const std::string_view token_view(token);
+    const std::size_t first_dot = token_view.find('.');
+    const std::size_t second_dot = token_view.find('.', first_dot + 1);
+    const std::string_view signing_input = token_view.substr(0, second_dot);
+    const std::string_view signature = token_view.substr(second_dot + 1);
 
+    if (config_.mode == AuthMode::Hs256) {
         if (!verify_hs256(signing_input, signature, config_.jwt_secret)) {
             result.error = "Invalid signature";
             result.status = 401;
             return result;
         }
     } else if (config_.mode == AuthMode::Rs256) {
-        // RS256 verification requires the JWKS public keys, which are fetched
-        // and cached by the server. Without a usable key the token cannot be
-        // accepted.
-        if (cached_key_count() == 0) {
+        // The signing key is selected by the "kid" header of the JWT.
+        std::string kid;
+        if (header.contains("kid") && header["kid"].is_string()) {
+            kid = header["kid"].get<std::string>();
+        }
+
+        JwksKey key;
+        if (!jwks_key(kid, key)) {
             result.error = "No signing keys available";
             result.status = 401;
             return result;
         }
-        result.error = "RS256 verification unavailable";
-        result.status = 401;
-        return result;
+
+        if (!verify_rs256(signing_input, signature, key.public_key_pem)) {
+            result.error = "Invalid signature";
+            result.status = 401;
+            return result;
+        }
     }
 
     // Account id.

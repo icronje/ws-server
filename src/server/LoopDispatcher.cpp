@@ -1,7 +1,7 @@
 #include "LoopDispatcher.hpp"
 
-#include <Loop.h>
-#include <MoveOnlyFunction.h>
+#include <uwebsockets/Loop.h>
+#include <uwebsockets/MoveOnlyFunction.h>
 
 #include <algorithm>
 #include <cassert>

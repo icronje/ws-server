@@ -7,7 +7,7 @@
 #include "protocol/JsonEnvelope.hpp"
 #include "protocol/MessageRouter.hpp"
 
-#include <App.h>
+#include <uwebsockets/App.h>
 
 #include <spdlog/spdlog.h>
 
@@ -287,7 +287,7 @@ void WsServer::worker_main(std::uint32_t worker_index) {
                });
 
     // Register this worker's loop so other workers can post work onto it.
-    uWS::Loop *loop = uWS::Loop::get();
+    uWS::Loop *loop = app.getLoop();
     dispatcher_.register_loop(loop);
 
     // The uWS event loop runs until the app is closed.

@@ -6,14 +6,14 @@
   "homepage": "https://github.com/icronje/ws-server",
   "license": "MIT",
   "dependencies": [
-    {
-      "name": "uwebsockets",
-      "version>=": "20.81.0"
-    },
     "nlohmann-json",
     "spdlog",
     "openssl",
     "zlib",
+    {
+      "name": "uwebsockets",
+      "version>=": "20.81.0"
+    },
     {
       "name": "catch2",
       "host": true

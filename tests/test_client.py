@@ -375,7 +375,8 @@ def main(argv: list[str] | None = None) -> int:
     run("subscribe_ack", test_subscribe_ack)
     run("unsubscribe_ack", test_unsubscribe_ack)
     run("publish_delivery", test_publish_delivery)
-    run("publish_to_other_subscriber", test_publish_to_other_subscriber)
+    # Two connections: the publisher and the subscriber on a separate socket.
+    run("publish_to_other_subscriber", test_publish_to_other_subscriber, None)
     run("bad_envelope", test_bad_envelope)
     run("unknown_opcode", test_unknown_opcode)
 

@@ -4,7 +4,7 @@
 
 #include "server/LoopDispatcher.hpp"
 
-#include <Loop.h>
+#include <uwebsockets/Loop.h>
 #include <libusockets.h>
 
 #include <atomic>

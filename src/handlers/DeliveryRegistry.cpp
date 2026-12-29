@@ -1,5 +1,8 @@
 #include "DeliveryRegistry.hpp"
 
+#include <mutex>
+#include <shared_mutex>
+
 namespace ws::handlers {
 
 void DeliveryRegistry::set_hook(std::uint32_t worker_index, DeliveryHook hook) {

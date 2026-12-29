@@ -10,7 +10,7 @@
 #ifndef WS_SERVER_SOCKET_HPP
 #define WS_SERVER_SOCKET_HPP
 
-#include <WebSocket.h>
+#include <uwebsockets/WebSocket.h>
 
 #include "server/SessionData.hpp"
 

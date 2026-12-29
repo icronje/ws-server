@@ -15,11 +15,13 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "security/JwksClient.hpp"
 #include "server/SessionData.hpp"
 
 namespace ws::security {
@@ -111,13 +113,35 @@ public:
     /// Drop every cached JWKS key.
     void clear_key_cache();
 
+    /// Replace the function used to fetch the JWKS document.
+    ///
+    /// Exposed for tests, which use it to serve a mock JWKS endpoint without
+    /// a network. The cache is dropped, so the next lookup refetches.
+    void set_jwks_fetcher(JwksFetcher fetcher);
+
 private:
+    /// The JWKS cache, created on first use.
+    ///
+    /// Requires the cache mutex to be held by the caller.
+    JwksCache &jwks_cache() const;
+
+    /// Look up a JWKS key by id, refreshing the cache when needed.
+    bool jwks_key(std::string_view kid, JwksKey &out) const;
+
     AuthConfig config_;
 
-    /// Cache of JWKS keys, keyed by key id.
+    /// Cache of JWKS public keys, keyed by key id.
+    ///
+    /// The cache is created lazily so a verifier that never uses RS256 never
+    /// touches the network.
     mutable std::mutex cache_mutex_;
-    mutable std::map<std::string, std::string> jwks_keys_;
-    mutable std::chrono::steady_clock::time_point jwks_fetched_at_{};
+    mutable std::unique_ptr<JwksCache> jwks_cache_;
+
+    /// Function used to fetch the JWKS document.
+    ///
+    /// Empty means the default transport (OpenSSL BIO) is used. Tests replace
+    /// it to serve a mock JWKS endpoint.
+    mutable JwksFetcher jwks_fetcher_;
 };
 
 } // namespace ws::security

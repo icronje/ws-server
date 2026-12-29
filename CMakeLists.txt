@@ -42,31 +42,22 @@ if(WS_USE_VCPKG)
   # Manifest mode: vcpkg installs the dependencies listed in vcpkg.json into
   # the build tree's vcpkg_installed directory.
   #
-  # The uWebSockets/uSockets ports are "unofficial" upstream, so their CMake
-  # config packages are named unofficial-uwebsockets / unofficial-usockets and
-  # they export the unofficial::uwebsockets::uwebsockets and
-  # unofficial::usockets::usockets targets.
-  find_package(unofficial-uwebsockets CONFIG QUIET)
-  find_package(unofficial-usockets CONFIG QUIET)
-  find_package(nlohmann_json CONFIG QUIET)
-  find_package(spdlog CONFIG QUIET)
-  find_package(OpenSSL CONFIG QUIET)
-  find_package(ZLIB CONFIG QUIET)
+  # The uWebSockets port is header-only and ships an INTERFACE target; uSockets
+  # is the compiled C library it links against. Both are found through the
+  # "unofficial-*" config packages.
+  find_package(unofficial-uwebsockets CONFIG REQUIRED)
+  find_package(unofficial-usockets CONFIG REQUIRED)
+  find_package(nlohmann_json CONFIG REQUIRED)
+  find_package(spdlog CONFIG REQUIRED)
+  find_package(OpenSSL CONFIG REQUIRED)
+  find_package(ZLIB CONFIG REQUIRED)
 
-  # Both ports install their headers flat into <prefix>/include/uwebsockets
-  # (App.h, Loop.h, WebSocket.h, ...), so that directory is the include root.
-  find_path(UWS_INCLUDE_DIR Loop.h
-    PATH_SUFFIXES uwebsockets uWebSockets)
-
-  # The uSockets static library is installed as libuSockets.a.
-  find_library(UWS_LIBRARY NAMES uSockets usockets)
-
-  if(NOT UWS_INCLUDE_DIR OR NOT UWS_LIBRARY)
-    message(FATAL_ERROR
-      "vcpkg dependencies were not found. Configure with "
-      "-DCMAKE_TOOLCHAIN_FILE=$ENV{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake "
-      "and make sure vcpkg.json is present in the source root.")
-  endif()
+  # The port installs the uWS headers under <prefix>/include/uwebsockets and
+  # libusockets.h next to them, so the include root is <prefix>/include.
+  set(UWS_INCLUDE_DIR "${unofficial-usockets_DIR}/../../../include")
+  get_filename_component(UWS_INCLUDE_DIR "${UWS_INCLUDE_DIR}" ABSOLUTE)
+  set(UWS_LIBRARY unofficial::usockets::usockets)
+  set(UWS_INTERFACE_TARGET unofficial::uwebsockets::uwebsockets)
 else()
   set(UWS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/uWebSockets"
       CACHE PATH "Path to a local uWebSockets checkout")
@@ -147,20 +138,15 @@ add_library(ws_server STATIC
   src/protocol/MessageRouter.cpp
   src/security/RateLimiter.cpp
   src/security/AuthVerifier.cpp
+  src/security/JwksClient.cpp
   src/handlers/ChannelRegistry.cpp
   src/handlers/DeliveryRegistry.cpp
   src/handlers/EchoAndPubSub.cpp
   src/config/ConfigLoader.cpp
 )
 
-# The uWebSockets headers are third-party code: mark their include directory
-# SYSTEM so the project's -Wall -Wextra -Werror does not turn upstream warnings
-# (e.g. sign-compare in HttpCache.h) into build failures.
 target_include_directories(ws_server PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
-)
-target_include_directories(ws_server SYSTEM PUBLIC
-  "${UWS_INCLUDE_DIR}"
 )
 
 target_link_libraries(ws_server PUBLIC
@@ -171,6 +157,12 @@ target_link_libraries(ws_server PUBLIC
   OpenSSL::SSL
   OpenSSL::Crypto
 )
+
+if(WS_USE_VCPKG)
+  target_link_libraries(ws_server PUBLIC ${UWS_INTERFACE_TARGET})
+else()
+  target_include_directories(ws_server PUBLIC "${UWS_INCLUDE_DIR}")
+endif()
 
 target_compile_options(ws_server PRIVATE ${WS_STRICT_WARNINGS})
 
