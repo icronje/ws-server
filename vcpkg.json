@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "ws-server",
+  "version-string": "0.1.0",
+  "description": "C++20 WebSocket server built on uWebSockets",
+  "homepage": "https://github.com/icronje/ws-server",
+  "license": "MIT",
+  "dependencies": [
+    {
+      "name": "uwebsockets",
+      "version>=": "20.81.0"
+    },
+    "nlohmann-json",
+    "spdlog",
+    "openssl",
+    "zlib",
+    {
+      "name": "catch2",
+      "host": true
+    }
+  ],
+  "builtin-baseline": "2d936b0c73f29bed136514e801335c74c2779203",
+  "overrides": []
+}

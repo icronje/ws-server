@@ -1,6 +1,12 @@
 # Build output
 build/
 cmake-build-*/
+out/
+
+# vcpkg
+vcpkg_installed/
+vcpkg_manifest_installed/
+vcpkg/
 
 # Local dependency checkouts / symlinks.
 # These point at absolute paths on the build machine and are provided by the
@@ -9,7 +15,16 @@ third_party/uWebSockets
 third_party/Catch2
 third_party/zlib
 
+# Certificates and keys must never be committed.
+*.pem
+*.key
+*.crt
+config/*.local.json
+
 # Editor / OS noise
 *.swp
 .DS_Store
 compile_commands.json
+.cache/
+__pycache__/
+*.pyc

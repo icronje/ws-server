@@ -60,9 +60,20 @@ public:
             return;
         }
         // Closing the keep-alive timer lets us_loop_run() return.
+        //
+        // us_timer_close() must run on the thread that owns the loop: it stops
+        // the poll and frees it, and it decrements the loop's poll count that
+        // us_loop_run() tests to decide whether to keep running. Doing that
+        // from another thread is a data race, and it also leaves the owning
+        // thread blocked in epoll_wait() -- the loop is never woken, so it
+        // never notices that the last poll is gone.
+        //
+        // uWS::Loop::defer() runs the callback on the loop's own thread and
+        // wakes the loop up, so the close is processed and the loop exits.
         if (keepAlive_) {
-            us_timer_close(keepAlive_);
+            us_timer_t *timer = keepAlive_;
             keepAlive_ = nullptr;
+            loop_->defer([timer] { us_timer_close(timer); });
         }
         {
             std::unique_lock<std::mutex> lock(ready_mutex_);

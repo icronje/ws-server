@@ -1,0 +1,59 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8080,
+    "worker_threads": 0,
+    "max_payload_bytes": 65536,
+    "idle_timeout_ms": 300000,
+    "handshake_timeout_ms": 10000,
+    "backpressure_high_water_bytes": 1048576,
+    "backpressure_low_water_bytes": 262144,
+    "shutdown_timeout_ms": 10000
+  },
+
+  "tls": {
+    "enabled": false,
+    "cert_file": "config/certs/server.crt",
+    "key_file": "config/certs/server.key",
+    "min_version": "TLSv1.2",
+    "cipher_suites": [
+      "TLS_AES_256_GCM_SHA384",
+      "TLS_CHACHA20_POLY1305_SHA256",
+      "TLS_AES_128_GCM_SHA256"
+    ],
+    "sni_map": {},
+    "alpn_protocols": ["http/1.1"]
+  },
+
+  "auth": {
+    "enabled": true,
+    "mode": "hs256",
+    "jwt_secret": "change-me-in-production",
+    "jwks_url": "",
+    "jwks_cache_ttl_seconds": 300,
+    "required_claims": ["exp", "sub"],
+    "issuer": "",
+    "audience": "",
+    "clock_skew_seconds": 30,
+    "hash_account_ids": true
+  },
+
+  "rate_limit": {
+    "enabled": true,
+    "tokens_per_second": 100.0,
+    "burst_capacity": 200.0,
+    "refill_interval_ms": 10
+  },
+
+  "logging": {
+    "level": "info",
+    "pattern": "[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [%t] %v",
+    "file": "",
+    "flush_interval_seconds": 0
+  },
+
+  "channels": {
+    "max_subscriptions_per_session": 32,
+    "namespace": "org"
+  }
+}
