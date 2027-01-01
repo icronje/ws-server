@@ -132,6 +132,7 @@ find_package(OpenSSL REQUIRED)
 # ---------------------------------------------------------------------------
 add_library(ws_server STATIC
   src/server/LoopDispatcher.cpp
+  src/server/WorkerPool.cpp
   src/server/WsServer.cpp
   src/protocol/FrameCodec.cpp
   src/protocol/JsonEnvelope.cpp

@@ -13,7 +13,6 @@ namespace ws::handlers {
 
 namespace {
 
-/// Build a frame buffer big enough for a payload plus the frame header.
 std::string build_frame(std::uint16_t opcode, std::string_view payload) {
     protocol::FrameCodec codec;
     std::string buffer(protocol::FrameCodec::frame_size(payload.size()), '\0');
@@ -26,7 +25,6 @@ std::string build_frame(std::uint16_t opcode, std::string_view payload) {
     return buffer;
 }
 
-/// Send a frame to a peer, if the peer is still open.
 void send_frame(server::Socket *ws, std::uint16_t opcode, std::string_view payload) {
     if (ws == nullptr) {
         return;
@@ -38,7 +36,6 @@ void send_frame(server::Socket *ws, std::uint16_t opcode, std::string_view paylo
     ws->send(std::string_view(frame.data(), frame.size()), uWS::OpCode::BINARY);
 }
 
-/// Send a JSON error envelope and close the connection with the given code.
 void send_error_and_close(server::Socket *ws, std::string_view code,
                           std::string_view message, std::uint16_t close_code = 1008) {
     send_frame(ws, static_cast<std::uint16_t>(server::Opcode::Error),
@@ -71,9 +68,8 @@ void register_echo_handler(protocol::MessageRouter &router) {
     router.register_handler(kEchoOpcode,
                             [](server::SessionData &session, std::string_view payload,
                                server::Socket *ws) -> bool {
-                                (void)session;
-                                // The echo hot path copies the payload into a
-                                // frame buffer and sends it straight back.
+                                spdlog::debug("Handler: echo conn_id={}, payload_size={}", 
+                                    session.connection_id, payload.size());
                                 send_frame(ws, kEchoOpcode, payload);
                                 return true;
                             });
@@ -86,25 +82,35 @@ void register_subscribe_handler(protocol::MessageRouter &router,
                             [&registry, worker_index](server::SessionData &session,
                                                      std::string_view payload,
                                                      server::Socket *ws) -> bool {
+                                spdlog::debug("Handler: subscribe conn_id={}, payload_size={}", 
+                                    session.connection_id, payload.size());
+                                
                                 const auto envelope = protocol::parse_envelope(payload);
                                 if (!envelope) {
-                                    send_error_and_close(ws, "BAD_REQUEST",
-                                                         "Invalid subscribe envelope");
+                                    spdlog::warn("Handler: subscribe - invalid envelope conn_id={}", session.connection_id);
+                                    send_error_and_close(ws, "BAD_REQUEST", "Invalid subscribe envelope");
                                     return false;
                                 }
 
+                                spdlog::debug("Handler: subscribe conn_id={}, channel='{}'", 
+                                    session.connection_id, envelope->channel);
+                                
                                 const std::uint64_t hash = server::fnv1a64(envelope->channel.c_str());
                                 if (!session.subscribe(hash)) {
-                                    send_error_and_close(ws, "SUBSCRIBE_FAILED",
-                                                         "Subscription limit reached");
+                                    spdlog::warn("Handler: subscribe - limit reached conn_id={}", session.connection_id);
+                                    send_error_and_close(ws, "SUBSCRIBE_FAILED", "Subscription limit reached");
                                     return false;
                                 }
 
                                 const ConnectionKey key{worker_index, session.connection_id};
                                 registry.subscribe(envelope->channel, key);
+                                spdlog::debug("Handler: subscribe - registered in registry conn_id={}, channel='{}'", 
+                                    session.connection_id, envelope->channel);
 
                                 send_frame(ws, static_cast<std::uint16_t>(server::Opcode::Ack),
                                            protocol::build_ack_envelope(envelope->channel));
+                                spdlog::info("Handler: subscribe - success conn_id={}, channel='{}'", 
+                                    session.connection_id, envelope->channel);
                                 return true;
                             });
 }
@@ -116,21 +122,31 @@ void register_unsubscribe_handler(protocol::MessageRouter &router,
                             [&registry, worker_index](server::SessionData &session,
                                                      std::string_view payload,
                                                      server::Socket *ws) -> bool {
+                                spdlog::debug("Handler: unsubscribe conn_id={}, payload_size={}", 
+                                    session.connection_id, payload.size());
+                                
                                 const auto envelope = protocol::parse_envelope(payload);
                                 if (!envelope) {
-                                    send_error_and_close(ws, "BAD_REQUEST",
-                                                         "Invalid unsubscribe envelope");
+                                    spdlog::warn("Handler: unsubscribe - invalid envelope conn_id={}", session.connection_id);
+                                    send_error_and_close(ws, "BAD_REQUEST", "Invalid unsubscribe envelope");
                                     return false;
                                 }
 
+                                spdlog::debug("Handler: unsubscribe conn_id={}, channel='{}'", 
+                                    session.connection_id, envelope->channel);
+                                
                                 const std::uint64_t hash = server::fnv1a64(envelope->channel.c_str());
                                 session.unsubscribe(hash);
 
                                 const ConnectionKey key{worker_index, session.connection_id};
                                 registry.unsubscribe(envelope->channel, key);
+                                spdlog::debug("Handler: unsubscribe - removed from registry conn_id={}, channel='{}'", 
+                                    session.connection_id, envelope->channel);
 
                                 send_frame(ws, static_cast<std::uint16_t>(server::Opcode::Ack),
                                            protocol::build_ack_envelope(envelope->channel));
+                                spdlog::info("Handler: unsubscribe - success conn_id={}, channel='{}'", 
+                                    session.connection_id, envelope->channel);
                                 return true;
                             });
 }
@@ -145,78 +161,61 @@ void register_publish_handler(protocol::MessageRouter &router,
                             [&registry, &dispatcher, &delivery_registry, worker_index,
                              deliver_local](server::SessionData &session, std::string_view payload,
                                             server::Socket *ws) -> bool {
+                                spdlog::debug("Handler: publish conn_id={}, payload_size={}", 
+                                    session.connection_id, payload.size());
+                                
                                 const auto envelope = protocol::parse_envelope(payload);
                                 if (!envelope) {
-                                    send_error_and_close(ws, "BAD_REQUEST",
-                                                         "Invalid publish envelope");
+                                    spdlog::warn("Handler: publish - invalid envelope conn_id={}", session.connection_id);
+                                    send_error_and_close(ws, "BAD_REQUEST", "Invalid publish envelope");
                                     return false;
                                 }
 
+                                spdlog::debug("Handler: publish conn_id={}, channel='{}'", 
+                                    session.connection_id, envelope->channel);
+                                
                                 if (!session.has_permission(server::kPermissionWrite)) {
-                                    send_error_and_close(ws, "FORBIDDEN",
-                                                         "Publish permission required", 1008);
+                                    spdlog::warn("Handler: publish - permission denied conn_id={}, account_id={}", 
+                                        session.connection_id, session.account_id);
+                                    send_error_and_close(ws, "FORBIDDEN", "Publish permission required", 1008);
                                     return false;
                                 }
+
+                                spdlog::debug("Handler: publish - permission check passed conn_id={}", session.connection_id);
 
                                 const std::string event =
-                                    protocol::build_event_envelope(envelope->channel,
-                                                                  envelope->payload);
+                                    protocol::build_event_envelope(envelope->channel, envelope->payload);
 
-                                // Fan out to every subscriber of the channel.
-                                for (const ConnectionKey &subscriber :
-                                     registry.subscribers(envelope->channel)) {
+                                std::size_t subscriber_count = 0;
+                                for (const ConnectionKey &subscriber : registry.subscribers(envelope->channel)) {
+                                    subscriber_count++;
                                     if (subscriber.worker_index == worker_index) {
-                                        // Local delivery: the hook resolves the
-                                        // socket from this worker's table.
-                                        deliver_local(subscriber.connection_id, kPublishOpcode,
-                                                      event);
+                                        deliver_local(subscriber.connection_id, kPublishOpcode, event);
                                         continue;
                                     }
 
-                                    // Cross-worker delivery: post the frame onto
-                                    // the owning worker's event loop. The
-                                    // receiving worker resolves the connection
-                                    // from its own table via the hook that the
-                                    // server installs for that worker.
                                     const std::uint32_t target_worker = subscriber.worker_index;
                                     const std::uint64_t target_connection = subscriber.connection_id;
-
-                                    // defer_to_loop() takes a dispatcher *slot*,
-                                    // not a worker index. Workers register
-                                    // concurrently, so the slot a worker got is
-                                    // a permutation of the worker indexes and
-                                    // the two must not be used
-                                    // interchangeably. Resolve the
-                                    // subscriber's worker index to its real
-                                    // slot before posting, otherwise the
-                                    // event is delivered onto the wrong
-                                    // worker's loop and the subscriber never
-                                    // sees it.
-                                    const std::size_t target_slot =
-                                        dispatcher.slot_for_worker(target_worker);
-                                    if (target_slot ==
-                                        server::kInvalidSlot) {
-                                        // The owning worker is gone; drop
-                                        // this subscriber's event instead of
-                                        // posting it to an arbitrary loop.
+                                    const std::size_t target_slot = dispatcher.slot_for_worker(target_worker);
+                                    if (target_slot == server::kInvalidSlot) {
                                         continue;
                                     }
 
                                     dispatcher.defer_to_loop(
                                         target_slot,
-                                        [target_worker, target_connection, event,
-                                         &delivery_registry]() {
-                                            // Resolve the hook of the receiving
-                                            // worker at execution time: the
-                                            // registry is filled at startup.
-                                            const DeliveryHook hook =
-                                                delivery_registry.hook(target_worker);
+                                        [target_worker, target_connection, event, &delivery_registry]() {
+                                            const DeliveryHook hook = delivery_registry.hook(target_worker);
                                             if (hook) {
                                                 hook(target_connection, kPublishOpcode, event);
                                             }
                                         });
                                 }
-
+                                
+                                spdlog::debug("Handler: publish - broadcast to {} subscribers conn_id={}, channel='{}'", 
+                                    subscriber_count, session.connection_id, envelope->channel);
+                                spdlog::info("Handler: publish - success conn_id={}, channel='{}', subscribers={}", 
+                                    session.connection_id, envelope->channel, subscriber_count);
+                                
                                 return true;
                             });
 }

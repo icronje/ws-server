@@ -1,59 +1,46 @@
 {
   "server": {
-    "host": "0.0.0.0",
     "port": 8080,
-    "worker_threads": 0,
+    "bind_address": "0.0.0.0",
+    "thread_count": 0,
     "max_payload_bytes": 65536,
-    "idle_timeout_ms": 300000,
-    "handshake_timeout_ms": 10000,
-    "backpressure_high_water_bytes": 1048576,
-    "backpressure_low_water_bytes": 262144,
-    "shutdown_timeout_ms": 10000
+    "idle_timeout_seconds": 60,
+    "shutdown_timeout_seconds": 30
   },
-
   "tls": {
     "enabled": false,
-    "cert_file": "config/certs/server.crt",
-    "key_file": "config/certs/server.key",
-    "min_version": "TLSv1.2",
-    "cipher_suites": [
-      "TLS_AES_256_GCM_SHA384",
-      "TLS_CHACHA20_POLY1305_SHA256",
-      "TLS_AES_128_GCM_SHA256"
-    ],
+    "cert_file": "",
+    "key_file": "",
     "sni_map": {},
-    "alpn_protocols": ["http/1.1"]
+    "min_version": "TLSv1.2",
+    "cipher_suites": "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-GCM-SHA384"
   },
-
   "auth": {
-    "enabled": true,
-    "mode": "hs256",
-    "jwt_secret": "ELvCY1ZTM60gx8MW+pxrsyGAq8QNdYHsC5hXgpQUHlo=",
-    "jwks_url": "",
+    "type": "jwt_hs256",
+    "jwks_url": "https://auth.example.com/.well-known/jwks.json",
     "jwks_cache_ttl_seconds": 300,
+    "hmac_secret": "test-secret",
+    "issuer": "https://auth.example.com",
+    "audience": "ws-server",
+    "clock_skew_tolerance_seconds": 30,
     "required_claims": ["exp", "sub"],
-    "issuer": "",
-    "audience": "",
-    "clock_skew_seconds": 30,
-    "hash_account_ids": true
+    "token_sources": ["authorization_header", "websocket_protocol", "query_param"]
   },
-
-  "rate_limit": {
+  "rate_limiter": {
     "enabled": true,
-    "tokens_per_second": 100.0,
-    "burst_capacity": 200.0,
+    "tokens_per_second": 100,
+    "burst_capacity": 200,
     "refill_interval_ms": 10
   },
-
-  "logging": {
-    "level": "info",
-    "pattern": "[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [%t] %v",
-    "file": "",
-    "flush_interval_seconds": 0
+  "backpressure": {
+    "enabled": true,
+    "buffered_threshold_bytes": 1048576,
+    "max_backpressure_duration_ms": 5000,
+    "drop_telemetry_on_backpressure": true
   },
-
-  "channels": {
-    "max_subscriptions_per_session": 32,
-    "namespace": "org"
+  "logging": {
+    "level": "debug",
+    "format": "json",
+    "output": "stdout"
   }
 }
